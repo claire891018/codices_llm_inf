@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# Outputs
+eval_output/
+*.log
+
+# Editor
+.vscode/

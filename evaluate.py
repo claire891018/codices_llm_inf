@@ -159,10 +159,22 @@ def _print_running_stats(stats: Dict[int, Dict[str, int]]) -> None:
 
 
 # -----------------------------
-# Ollama client
+# LLM clients (Ollama + llama.cpp server)
 # -----------------------------
 
-class OllamaClient:
+class BaseLLMClient:
+    """Minimal interface used by the evaluator."""
+
+    def score_labels(
+        self,
+        text: str,
+        options: List[Tuple[str, str]],
+        context_path: str = "",
+    ) -> Tuple[Dict[str, float], str, bool]:
+        raise NotImplementedError
+
+
+class OllamaClient(BaseLLMClient):
     def __init__(
         self,
         base_url: str = "http://localhost:11434",
@@ -326,12 +338,12 @@ class OllamaClient:
                 
                 # Cache the FULL response
                 self._cache_set(prompt_fingerprint, parsed)
-                
+
+                # Flush periodically
                 if self.cache_path:
-                    # Flush periodically
                     with self._cache_lock:
                         if len(self._cache) % 50 == 0:
-                            self._cache_save()
+                            self._cache_flush()
                 
                 return dct, content, False
 
@@ -345,6 +357,209 @@ class OllamaClient:
                     break
 
         raise RuntimeError(f"Ollama request failed after {self.max_retries} attempts: {last_err}") from last_err
+
+
+class LlamaCppClient(BaseLLMClient):
+    """Client for llama.cpp's `llama-server` (OpenAI-compatible API)."""
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:8080",
+        model: str = "",
+        timeout_s: int = 300,
+        temperature: float = 0.0,
+        max_retries: int = 3,
+        retry_backoff_s: float = 2.0,
+        cache_path: Optional[str] = None,
+        print_ollama: bool = False,  # keep arg name for CLI compatibility
+        system_prompt: Optional[str] = None,
+        max_tokens: int = 512,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.model = model or "llama.cpp"
+        self.timeout_s = timeout_s
+        self.temperature = temperature
+        self.max_retries = max_retries
+        self.retry_backoff_s = retry_backoff_s
+        self.cache_path = cache_path
+        self.print_raw = print_ollama
+        self.system_prompt = system_prompt
+        self.max_tokens = max_tokens
+
+        self._cache: Dict[str, Dict[str, float]] = {}
+        self._cache_lock = threading.Lock()
+        if cache_path and os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    self._cache = json.load(f)
+            except Exception:
+                self._cache = {}
+
+    def _cache_get(self, key: str) -> Optional[Dict[str, float]]:
+        if not self.cache_path:
+            return None
+        with self._cache_lock:
+            return self._cache.get(key)
+
+    def _cache_set(self, key: str, value: Dict[str, float]) -> None:
+        if not self.cache_path:
+            return
+        with self._cache_lock:
+            self._cache[key] = value
+
+    def _cache_flush(self) -> None:
+        if not self.cache_path:
+            return
+        with self._cache_lock:
+            try:
+                os.makedirs(os.path.dirname(self.cache_path) or ".", exist_ok=True)
+                tmp = self.cache_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self._cache, f, ensure_ascii=False)
+                os.replace(tmp, self.cache_path)
+            except Exception:
+                pass
+
+    def score_labels(self, text: str, options: List[Tuple[str, str]], context_path: str = "") -> Tuple[Dict[str, float], str, bool]:
+        prompt_fingerprint = hashlib.sha256(
+            ("llama.cpp" + "\n" + self.model + "\n" + text + "\n" + context_path + "\n" + "\n".join(f"{c}\t{n}" for c, n in options)).encode("utf-8")
+        ).hexdigest()
+
+        cached = self._cache_get(prompt_fingerprint)
+        if cached is not None:
+            valid_codes = {c for c, _ in options}
+            safe_scores = {}
+            for k, v in cached.items():
+                if k in valid_codes:
+                    try:
+                        safe_scores[k] = float(v)
+                    except Exception:
+                        pass
+            return safe_scores, json.dumps(cached, ensure_ascii=False), True
+
+        sys_msg = self.system_prompt or (
+            "You are a careful multi-label classifier for a hierarchical thesaurus. "
+            "Given a passage, the CURRENT HIERARCHY PATH, and a list of candidate labels at this level, "
+            "output a JSON object mapping EACH label code to a confidence score between 0 and 1. "
+            "Output MUST be a single JSON object. Include ALL candidate codes exactly once. "
+            "No extra text, no markdown, no explanations."
+        )
+
+        option_lines = "\n".join([f"- {code}: {name}" for code, name in options])
+        context_block = f"Current Hierarchy Path:\n{context_path}\n\n" if context_path else ""
+        user_msg = (
+            "Passage:\n"
+            f"{text}\n\n"
+            f"{context_block}"
+            "Candidate labels (same hierarchy level):\n"
+            f"{option_lines}\n\n"
+            "Return only the JSON object mapping label code -> confidence."
+        )
+
+        url = f"{self.base_url}/v1/chat/completions"
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+
+        last_err = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                r = requests.post(url, json=payload, timeout=self.timeout_s)
+                r.raise_for_status()
+                data = r.json()
+                content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content", "")
+
+                if self.print_raw:
+                    print("  [llama.cpp raw reply]")
+                    print(content.strip() if content else "(empty)")
+                    print("  [/llama.cpp raw reply]")
+
+                json_text = _extract_json_object(content)
+                parsed = json.loads(json_text)
+
+                dct: Dict[str, float] = {}
+                valid_codes = {c for c, _ in options}
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        if k in valid_codes:
+                            try:
+                                dct[k] = float(v)
+                            except Exception:
+                                pass
+
+                self._cache_set(prompt_fingerprint, parsed if isinstance(parsed, dict) else {})
+                if self.cache_path:
+                    with self._cache_lock:
+                        if len(self._cache) % 50 == 0:
+                            self._cache_flush()
+
+                return dct, content, False
+            except Exception as e:
+                last_err = e
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_backoff_s * attempt)
+                else:
+                    break
+
+        raise RuntimeError(f"llama.cpp request failed after {self.max_retries} attempts: {last_err}") from last_err
+
+
+def make_llm_client(
+    backend: str,
+    base_url: str,
+    model: str,
+    timeout_s: int,
+    temperature: float,
+    force_json: bool,
+    max_retries: int,
+    retry_backoff_s: float,
+    cache_path: Optional[str],
+    print_ollama: bool,
+    system_prompt: Optional[str],
+) -> BaseLLMClient:
+    backend = (backend or "auto").lower().strip()
+
+    if backend == "auto":
+        # Heuristics: Ollama typically uses /api/chat on port 11434; llama.cpp uses /v1/chat/completions.
+        if base_url.rstrip("/").endswith(":11434"):
+            backend = "ollama"
+        else:
+            backend = "llama_cpp"
+
+    if backend == "ollama":
+        return OllamaClient(
+            base_url=base_url,
+            model=model,
+            timeout_s=timeout_s,
+            temperature=temperature,
+            force_json=force_json,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
+            cache_path=cache_path,
+            print_ollama=print_ollama,
+            system_prompt=system_prompt,
+        )
+
+    if backend in {"llama_cpp", "llamacpp", "llama"}:
+        return LlamaCppClient(
+            base_url=base_url,
+            model=model,
+            timeout_s=max(timeout_s, 300),
+            temperature=temperature,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
+            cache_path=cache_path,
+            print_ollama=print_ollama,
+            system_prompt=system_prompt,
+        )
+
+    raise ValueError(f"Unknown backend: {backend}. Use ollama | llama_cpp | auto")
 
 
 # -----------------------------
@@ -396,7 +611,7 @@ def gt_prefixes_by_depth(gt_labels: List[str]) -> Dict[int, set]:
 def process_single_sample(
     idx: int,
     item: Dict,
-    client: OllamaClient,
+    client: BaseLLMClient,
     children: Dict[str, List[str]],
     code_to_name: Dict[str, str],
     threshold: float,
@@ -471,7 +686,7 @@ def process_single_sample(
                 options = [(c, code_to_name.get(c, "")) for c in sub]
 
                 if not quiet:
-                    log(f"  -> Ollama call batch {start//batch_size + 1}")
+                    log(f"  -> LLM call batch {start//batch_size + 1}")
 
                 sub_scores, raw_content, from_cache = client.score_labels(text, options, context_path=context_path)
                 scores_all.update(sub_scores)
@@ -600,6 +815,7 @@ def evaluate(
     csv_path: str,
     model: str,
     base_url: str,
+    backend: str,
     threshold: float,
     batch_size: int,
     out_dir: str,
@@ -648,18 +864,23 @@ def evaluate(
     # The modified OllamaClient uses a file lock effectively via flush, but let's make them share the MEMORY cache if possible.
     # Actually, simpler to just let them have their own caches and flush to the same file.
     
-    clients = []
+    clients: List[BaseLLMClient] = []
     for url in urls:
-        c = OllamaClient(
-            base_url=url,
-            model=model,
-            timeout_s=timeout_s,
-            force_json=force_json,
-            cache_path=cache_path,
-            print_ollama=print_ollama,
-            system_prompt=custom_sys_msg,
+        clients.append(
+            make_llm_client(
+                backend=backend,
+                base_url=url,
+                model=model,
+                timeout_s=timeout_s,
+                temperature=0.0,
+                force_json=force_json,
+                max_retries=3,
+                retry_backoff_s=2.0,
+                cache_path=cache_path,
+                print_ollama=print_ollama,
+                system_prompt=custom_sys_msg,
+            )
         )
-        clients.append(c)
 
     stats: Dict[int, Dict[str, int]] = {}      # depth -> {"tp": int, "fp": int, "fn": int}
     node_stats: Dict[Tuple[int, str], Dict[str, int]] = {}  # (depth, node_prefix) -> {"tp": int, "fp": int, "fn": int}
@@ -861,8 +1082,10 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--data", required=True, help="Path to dataset JSON (list of {text, labels}).")
     p.add_argument("--csv", required=True, help="Path to thesaurus CSV with columns code,label.")
-    p.add_argument("--model", default="llama3.1", help="Ollama model name (e.g., llama3.1).")
-    p.add_argument("--base-url", default="http://localhost:11434", help="Ollama base URL (comma-separated for parallel).")
+    p.add_argument("--backend", default="auto", choices=["auto", "ollama", "llama_cpp"],
+                   help="LLM backend: auto (infer from base-url), ollama (/api/chat), llama_cpp (llama-server /v1/chat/completions).")
+    p.add_argument("--model", default="llama3.1", help="Model identifier. For Ollama: actual model name. For llama.cpp: any string (for logging).")
+    p.add_argument("--base-url", default="http://localhost:11434", help="Base URL (comma-separated for parallel). Example: http://localhost:11434 or http://localhost:8080")
     p.add_argument("--threshold", type=float, default=0.5, help="Confidence threshold for pass/fail.")
     p.add_argument("--batch-size", type=int, default=30, help="Max labels per Ollama call (auto-batches).")
     p.add_argument("--out-dir", default="out_eval", help="Output directory.")
@@ -872,7 +1095,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-force-json", action="store_true", help="Disable Ollama format=json.")
     p.add_argument("--print-ollama", action="store_true", help="Print raw Ollama replies to terminal (and store per-batch raw in jsonl).")
     p.add_argument("--quiet", action="store_true", help="Only show the tqdm bar + final report (no per-node prints).")
-    p.add_argument("--system-prompt-file", type=str, default=None, help="Path to a python file defining 'sys_msg'.")
+    p.add_argument("--system-prompt-file", type=str, default=None,
+                   help="Path to a file that defines a python variable 'sys_msg' (executed via exec).")
     return p.parse_args()
 
 
@@ -883,6 +1107,7 @@ if __name__ == "__main__":
         csv_path=args.csv,
         model=args.model,
         base_url=args.base_url,
+        backend=args.backend,
         threshold=args.threshold,
         batch_size=max(1, args.batch_size),
 
